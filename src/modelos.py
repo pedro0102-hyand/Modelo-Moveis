@@ -26,3 +26,7 @@ class Item(BaseModel):
 
 class ItensDaPagina(BaseModel):
     itens: list[Item]
+    avisos: list[str] = Field(
+        default_factory=list,
+        description="Correções, errata e avisos da página que alteram preços ou validade, copiados literalmente",
+    )
