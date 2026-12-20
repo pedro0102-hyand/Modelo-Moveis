@@ -1,0 +1,7 @@
+pdfplumber
+python-dotenv
+google-genai
+pydantic
+openpyxl
+tenacity
+pytest
