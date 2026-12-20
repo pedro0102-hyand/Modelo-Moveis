@@ -1,10 +1,12 @@
 import io
 import sys
 from pathlib import Path
+
 import pdfplumber
 from google import genai
+from google.genai.errors import APIError
 from google.genai import types
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 if __package__:
     from .config import GEMINI_API_KEY, GEMINI_MODEL, PDF_ENTRADA
@@ -31,9 +33,11 @@ Responda no formato JSON pedido. Regras:
 6. Condições gerais, índice, cabeçalhos e rodapés não são itens.
 7. Textos de correções/errata/avisos que mudam preço ou validade: copie cada um
    literalmente em "avisos". NÃO aplique a correção.
-8. Repita o nome do produto em todos os itens do bloco. Se o nome do produto não aparece
-   na página (bloco continuado da página anterior), use produto = "CONTINUAÇÃO <prefixo do código>"
-   (ex: "CONTINUAÇÃO IPE").
+8. "produto" é só o nome comercial (ex: "Sofá Jatobá", "Pufe Seixo"), sem configuração, medidas
+   ou tecido. A configuração (ex: "2 lugares", "Redondo Ø 50", "Módulo chaise") vai no início
+   da variacao. Se o bloco continua da página anterior e o nome do produto não aparece nesta
+   página, use o nome que aparece no CONTEXTO para o mesmo prefixo de código (ex: IPE-03
+   continua "Sofá Ipê"). O CONTEXTO serve só para isso: nunca extraia itens dele.
 """
 
 if not GEMINI_API_KEY:
@@ -43,7 +47,14 @@ if not GEMINI_MODEL:
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Função para gerar a imagem da página do PDF
+
+def _falha_transitoria(exc: BaseException) -> bool:
+    if not isinstance(exc, APIError):
+        return False
+    code = getattr(exc, "code", 0)
+    return code == 429 or code >= 500
+
+
 def _imagem_pagina(caminho: Path, numero: int) -> bytes:
     with pdfplumber.open(caminho) as pdf:
         img = pdf.pages[numero - 1].to_image(resolution=150).original
@@ -51,16 +62,21 @@ def _imagem_pagina(caminho: Path, numero: int) -> bytes:
     img.save(buf, format="PNG")
     return buf.getvalue()
 
-# Função para extrair itens de uma página do PDF usando o modelo Gemini
-@retry(stop=stop_after_attempt(4), wait=wait_exponential(min=5, max=60))
-def extrair_pagina(pagina: Pagina, caminho: Path = PDF_ENTRADA) -> ItensDaPagina:
+
+@retry(
+    retry=retry_if_exception(_falha_transitoria),
+    stop=stop_after_attempt(4),
+    wait=wait_exponential(min=5, max=60),
+)
+def extrair_pagina(pagina: Pagina, caminho: Path = PDF_ENTRADA, contexto: str = "") -> ItensDaPagina:
+    extra = f"\nCONTEXTO (página anterior, não extrair):\n{contexto}\n" if contexto else ""
     if pagina.escaneada:
         conteudo = [
             types.Part.from_bytes(data=_imagem_pagina(caminho, pagina.numero), mime_type="image/png"),
-            PROMPT + "\nA página está na imagem.",
+            PROMPT + extra + "\nA página está na imagem.",
         ]
     else:
-        conteudo = [PROMPT + "\nTEXTO DA PÁGINA:\n" + pagina.texto]
+        conteudo = [PROMPT + extra + "\nTEXTO DA PÁGINA:\n" + pagina.texto]
 
     resposta = client.models.generate_content(
         model=GEMINI_MODEL,
@@ -87,8 +103,8 @@ if __name__ == "__main__":
     paginas = ler_pdf()
     if not 1 <= numero <= len(paginas):
         raise SystemExit(f"Número da página inválido; use de 1 a {len(paginas)}")
-    pagina = paginas[numero - 1]
-    resultado = extrair_pagina(pagina)
+    contexto = paginas[numero - 2].texto if numero > 1 else ""
+    resultado = extrair_pagina(paginas[numero - 1], contexto=contexto)
     for it in resultado.itens:
-        print(it.codigo, "|", it.produto, "|", it.variacao, "|", it.preco, "|", it.situacao)
+        print(f"{it.codigo} | {it.produto} || {it.variacao} | {it.preco} | {it.situacao}")
     print(f"\n{len(resultado.itens)} itens | avisos: {resultado.avisos}")
